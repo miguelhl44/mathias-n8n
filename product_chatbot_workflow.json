@@ -1,0 +1,236 @@
+{
+  "name": "MicroConnect Product Recommendation Chatbot",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "product-chat",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook - Chat Message",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [240, 300],
+      "webhookId": "product-chat-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Load products database\nconst fs = require('fs');\nconst productsData = JSON.parse(fs.readFileSync('/home/user/mathias-n8n/products_database.json', 'utf8'));\n\n// Get user message and session from webhook\nconst userMessage = $input.item.json.body.message || $input.item.json.message || '';\nconst sessionId = $input.item.json.body.session_id || $input.item.json.session_id || 'default';\n\nreturn {\n  json: {\n    userMessage: userMessage,\n    sessionId: sessionId,\n    products: productsData,\n    totalProducts: productsData.length\n  }\n};"
+      },
+      "id": "load-products",
+      "name": "Load Products Database",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract conversation history from context\nconst sessionId = $input.item.json.sessionId;\nconst userMessage = $input.item.json.userMessage;\n\n// In-memory conversation storage (in production, use Redis or database)\nif (typeof global.conversations === 'undefined') {\n  global.conversations = {};\n}\n\nif (!global.conversations[sessionId]) {\n  global.conversations[sessionId] = [];\n}\n\n// Add user message to history\nglobal.conversations[sessionId].push({\n  role: 'user',\n  content: userMessage\n});\n\n// Keep only last 10 messages to manage context size\nif (global.conversations[sessionId].length > 10) {\n  global.conversations[sessionId] = global.conversations[sessionId].slice(-10);\n}\n\nreturn {\n  json: {\n    userMessage: userMessage,\n    sessionId: sessionId,\n    conversationHistory: global.conversations[sessionId].slice(0, -1), // Exclude current message\n    products: $input.item.json.products,\n    totalProducts: $input.item.json.totalProducts\n  }\n};"
+      },
+      "id": "conversation-memory",
+      "name": "Manage Conversation History",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "resource": "text",
+        "operation": "message",
+        "modelId": "gpt-4o-mini",
+        "options": {
+          "temperature": 0.3
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "=You are a product requirement extraction assistant for MicroConnect cables and accessories.\n\nYour task is to analyze the user's message and extract specific product requirements.\n\nUser message: {{ $json.userMessage }}\n\n{% if $json.conversationHistory.length > 0 %}\nConversation history:\n{% for msg in $json.conversationHistory %}\n{{ msg.role }}: {{ msg.content }}\n{% endfor %}\n{% endif %}\n\nAvailable product categories:\n- Audio Cables\n- Cable Gender Changers\n- Coaxial Cables\n- DisplayPort Cables\n- DVI Cables\n- InfiniBand & Fibre Optic Cable\n- HDMI Cables\n- Internal Power Cables\n- Lightning Cables\n- Networking Cables\n- Power Cables\n- Serial Cables\n- Telephone Cables\n- Thunderbolt Cables\n- USB Cables\n- VGA Cables\n- Video Cable Adapters\n- Wire Connectors\n\nExtract the following information from the user's request:\n1. Product type/category\n2. Cable type or connector type (e.g., HDMI, USB-C, DisplayPort)\n3. Cable length (if mentioned)\n4. Color preference (if mentioned)\n5. Quality requirements (e.g., high quality, premium, standard)\n6. Compatibility requirements (e.g., MacBook Pro 2017, specific device)\n7. Gender (Male/Female connectors)\n8. Any other specific requirements\n\nReturn ONLY a JSON object with these extracted requirements. Use null for any field not mentioned.\n\nExample:\n{\n  \"category\": \"HDMI Cables\",\n  \"connectorType\": \"HDMI\",\n  \"cableLength\": \"2m\",\n  \"color\": null,\n  \"quality\": \"high\",\n  \"compatibility\": \"MacBook Pro 2017\",\n  \"gender\": null,\n  \"otherRequirements\": \"needs high quality output\"\n}"
+            }
+          ]
+        }
+      },
+      "id": "extract-requirements",
+      "name": "AI - Extract Requirements",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.3,
+      "position": [900, 300],
+      "credentials": {
+        "openAiApi": {
+          "id": "openai-credentials",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse AI extracted requirements\nconst aiResponse = $input.item.json.message?.content || $input.item.json.response || '{}';\nlet requirements;\n\ntry {\n  // Try to parse JSON from AI response\n  const jsonMatch = aiResponse.match(/\\{[\\s\\S]*\\}/);\n  requirements = jsonMatch ? JSON.parse(jsonMatch[0]) : {};\n} catch (e) {\n  requirements = {};\n}\n\nconst products = $('Load Products Database').item.json.products;\nconst userMessage = $('Load Products Database').item.json.userMessage;\n\n// Search and filter products based on requirements\nlet matchedProducts = products;\n\n// Filter by category\nif (requirements.category) {\n  matchedProducts = matchedProducts.filter(p => \n    p.category.toLowerCase().includes(requirements.category.toLowerCase())\n  );\n}\n\n// Search in product names and descriptions\nconst searchTerms = [\n  requirements.connectorType,\n  requirements.compatibility,\n  requirements.otherRequirements\n].filter(Boolean).join(' ').toLowerCase();\n\nif (searchTerms) {\n  matchedProducts = matchedProducts.filter(p => {\n    const searchText = [\n      p['<Name>'],\n      p['Short Description'],\n      p['Connector 1'],\n      p['Connector 2'],\n      p['Compatibility']\n    ].filter(Boolean).join(' ').toLowerCase();\n    \n    return searchTerms.split(' ').some(term => searchText.includes(term));\n  });\n}\n\n// Filter by cable length if specified\nif (requirements.cableLength) {\n  const lengthValue = parseFloat(requirements.cableLength);\n  if (!isNaN(lengthValue)) {\n    matchedProducts = matchedProducts.filter(p => {\n      if (p['Cable length']) {\n        const productLength = parseFloat(p['Cable length']);\n        return Math.abs(productLength - lengthValue) <= 2; // Within 2m tolerance\n      }\n      return true;\n    });\n  }\n}\n\n// Filter by color if specified\nif (requirements.color) {\n  matchedProducts = matchedProducts.filter(p => {\n    const colorField = p['Product colour ☰      '] || p['Cable colour'] || '';\n    return colorField.toLowerCase().includes(requirements.color.toLowerCase());\n  });\n}\n\n// Filter by connector gender if specified\nif (requirements.gender) {\n  matchedProducts = matchedProducts.filter(p => {\n    const gender1 = (p['Connector 1 gender'] || '').toLowerCase();\n    const gender2 = (p['Connector 2 gender'] || '').toLowerCase();\n    const reqGender = requirements.gender.toLowerCase();\n    return gender1.includes(reqGender) || gender2.includes(reqGender);\n  });\n}\n\n// Limit to top 10 matches for AI evaluation\nmatchedProducts = matchedProducts.slice(0, 10);\n\nreturn {\n  json: {\n    requirements: requirements,\n    matchedProducts: matchedProducts,\n    totalMatches: matchedProducts.length,\n    userMessage: userMessage,\n    sessionId: $('Load Products Database').item.json.sessionId\n  }\n};"
+      },
+      "id": "search-products",
+      "name": "Search & Filter Products",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "resource": "text",
+        "operation": "message",
+        "modelId": "gpt-4o-mini",
+        "options": {
+          "temperature": 0.5
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "=You are a friendly and knowledgeable product recommendation assistant for MicroConnect cables and accessories.\n\nUser request: {{ $json.userMessage }}\n\nExtracted requirements: {{ JSON.stringify($json.requirements) }}\n\n{% if $json.totalMatches > 0 %}\nI found {{ $json.totalMatches }} matching products:\n\n{% for product in $json.matchedProducts %}\n---\nProduct {{ loop.index }}:\n- Name: {{ product['<Name>'] }}\n- Description: {{ product['Short Description'] }}\n- Category: {{ product.category }}\n{% if product['Cable length'] %}- Cable Length: {{ product['Cable length'] }}{% endif %}\n{% if product['Connector 1'] %}- Connector 1: {{ product['Connector 1'] }} ({{ product['Connector 1 gender'] }}){% endif %}\n{% if product['Connector 2'] %}- Connector 2: {{ product['Connector 2'] }} ({{ product['Connector 2 gender'] }}){% endif %}\n{% if product['Product colour ☰      '] %}- Colors: {{ product['Product colour ☰      '] }}{% endif %}\n{% if product['Compatibility'] %}- Compatibility: {{ product['Compatibility'] }}{% endif %}\n{% if product['MPN'] %}- Model Number: {{ product['MPN'] }}{% endif %}\n{% endfor %}\n\n---\n\nYour task:\n1. Analyze which product(s) best match the user's requirements\n2. Explain WHY it's the best match (reference specific requirements and product features)\n3. If multiple products are good, recommend the top 1-2 options\n4. Provide the product name, key specifications, and model number\n5. Be conversational and helpful, not robotic\n6. If the user asked about quality/premium, mention relevant quality features (connector plating, materials, etc.)\n\n{% else %}\nNo products matched the requirements: {{ JSON.stringify($json.requirements) }}\n\nYour task:\n1. Apologize that we couldn't find an exact match\n2. Suggest the user try:\n   - Different cable length\n   - Different connector type\n   - Browsing our categories\n3. Ask clarifying questions to better understand their needs\n4. Be helpful and friendly\n{% endif %}\n\nProvide your response as plain text (not JSON). Be concise but informative."
+            }
+          ]
+        }
+      },
+      "id": "ai-recommend",
+      "name": "AI - Recommend & Respond",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.3,
+      "position": [1340, 300],
+      "credentials": {
+        "openAiApi": {
+          "id": "openai-credentials",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get AI response\nconst aiMessage = $input.item.json.message?.content || $input.item.json.response || 'I apologize, but I encountered an error processing your request.';\nconst sessionId = $('Search & Filter Products').item.json.sessionId;\n\n// Save assistant response to conversation history\nif (typeof global.conversations !== 'undefined' && global.conversations[sessionId]) {\n  global.conversations[sessionId].push({\n    role: 'assistant',\n    content: aiMessage\n  });\n}\n\n// Format final response\nreturn {\n  json: {\n    response: aiMessage,\n    session_id: sessionId,\n    timestamp: new Date().toISOString()\n  }\n};"
+      },
+      "id": "format-response",
+      "name": "Format Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "webhook-response",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1780, 300]
+    },
+    {
+      "parameters": {
+        "content": "## How to Use This Workflow\n\n1. **Setup OpenAI API**: Add your OpenAI API credentials in n8n Settings > Credentials\n\n2. **Activate Workflow**: Click 'Active' toggle in top right\n\n3. **Get Webhook URL**: Click on 'Webhook - Chat Message' node to see your webhook URL\n\n4. **Test the Chatbot**: Send POST request to webhook URL:\n\n```bash\ncurl -X POST https://your-n8n-instance/webhook/product-chat \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\n    \"message\": \"I need an HDMI cable for MacBook Pro 2017 with high quality output\",\n    \"session_id\": \"user123\"\n  }'\n```\n\n5. **Integration Options**:\n   - Connect to Telegram Bot (replace webhook with Telegram Trigger)\n   - Connect to Slack (replace webhook with Slack Trigger)\n   - Build a web frontend that calls the webhook\n   - Use with WhatsApp Business API\n\n## Features\n\n✓ Semantic product search across 3,729 products\n✓ AI-powered requirement extraction\n✓ Intelligent product recommendations\n✓ Conversation memory (maintains context)\n✓ Multi-category support (18 product categories)\n✓ Natural language understanding\n✓ Filter by: type, length, color, compatibility, connectors\n\n## Product Database Location\n\n`/home/user/mathias-n8n/products_database.json`\n\nThe workflow automatically loads this file. Update it to modify product catalog.",
+        "height": 464.6651036556489,
+        "width": 436.9413013138686,
+        "color": 4
+      },
+      "id": "sticky-note",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [200, 460]
+    }
+  ],
+  "connections": {
+    "Webhook - Chat Message": {
+      "main": [
+        [
+          {
+            "node": "Load Products Database",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Products Database": {
+      "main": [
+        [
+          {
+            "node": "Manage Conversation History",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manage Conversation History": {
+      "main": [
+        [
+          {
+            "node": "AI - Extract Requirements",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI - Extract Requirements": {
+      "main": [
+        [
+          {
+            "node": "Search & Filter Products",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search & Filter Products": {
+      "main": [
+        [
+          {
+            "node": "AI - Recommend & Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI - Recommend & Respond": {
+      "main": [
+        [
+          {
+            "node": "Format Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Response": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 1,
+  "updatedAt": "2025-11-10T00:00:00.000Z",
+  "versionId": "1"
+}
